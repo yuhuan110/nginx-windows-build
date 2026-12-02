@@ -1,4 +1,4 @@
-name: Build nginx for Windows (x64)
+name: Build nginx for Windows (x64)-FD8192-with-ngx_cache_purge
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
       fd_setsize:
         description: 'FD_SETSIZE (1024 以上)'
         required: true
-        default: '4096'
+        default: '8192'
       pcre2_version:
         description: 'PCRE2 version'
         required: true
@@ -175,7 +175,7 @@ jobs:
             cp -r nginx/docs/html dist/html
           fi
           cd dist
-          7z a -tzip "../nginx-windows-fd${{ github.event.inputs.fd_setsize }}.zip" .
+          7z a -tzip "../nginx-windows-fd${{ github.event.inputs.fd_setsize }}-with-ngx_cache_purge.zip" .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

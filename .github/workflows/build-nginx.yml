@@ -1,4 +1,4 @@
-name: Build nginx for Windows (x64 Hardened)
+name: Build nginx for Windows (x64)
 
 on:
   workflow_dispatch:
@@ -10,19 +10,23 @@ on:
       fd_setsize:
         description: 'FD_SETSIZE (1024 以上)'
         required: true
-        default: '8192'
+        default: '4096'
       pcre2_version:
         description: 'PCRE2 version'
         required: true
         default: '10.46'
       zlib_version:
-        description: 'zlib version'
+        description: 'zlib version (zlib.net 当前根目录最新版)'
         required: true
         default: '1.4'
       openssl_version:
-        description: 'OpenSSL version (建议 3.5.x LTS)'
+        description: 'OpenSSL version'
         required: true
-        default: '3.5.9'
+        default: '3.0.14'
+      cache_purge_version:
+        description: 'ngx_cache_purge version (nginx-modules fork)'
+        required: true
+        default: '4.0.2'
 
 jobs:
   build:
@@ -39,16 +43,6 @@ jobs:
           perl-version: '5.38'
           distribution: strawberry
 
-      - name: Setup NASM (OpenSSL ASM acceleration)
-        uses: ilammy/setup-nasm@v1
-
-      - name: Verify toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          nasm -v
-          perl -v | head -n 3
-
       - name: Download sources
         shell: bash
         run: |
@@ -57,6 +51,7 @@ jobs:
           PCRE_VER=${{ github.event.inputs.pcre2_version }}
           ZLIB_VER=${{ github.event.inputs.zlib_version }}
           SSL_VER=${{ github.event.inputs.openssl_version }}
+          PURGE_VER=${{ github.event.inputs.cache_purge_version }}
 
           download() {
             curl -fSL --retry 3 --retry-delay 5 --connect-timeout 30 -o "$2" "$1"
@@ -70,23 +65,34 @@ jobs:
             fi
           }
 
+          # 1. nginx 本体
           download "https://nginx.org/download/nginx-${NGINX_VER}.tar.gz" nginx.tar.gz
           tar -xzf nginx.tar.gz
           mv "nginx-${NGINX_VER}" nginx
           cd nginx
           mkdir -p objs/lib
 
+          # 2. PCRE2
           download "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE_VER}/pcre2-${PCRE_VER}.tar.gz" pcre2.tar.gz
           tar -xzf pcre2.tar.gz -C objs/lib
 
+          # 3. zlib
           download "https://zlib.net/zlib-${ZLIB_VER}.tar.gz" zlib.tar.gz
           tar -xzf zlib.tar.gz -C objs/lib
 
+          # 4. OpenSSL
           download "https://github.com/openssl/openssl/releases/download/openssl-${SSL_VER}/openssl-${SSL_VER}.tar.gz" openssl.tar.gz
           tar -xzf openssl.tar.gz -C objs/lib
 
+          # 5. ngx_cache_purge (nginx-modules fork)
+          download "https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/${PURGE_VER}.tar.gz" ngx_cache_purge.tar.gz
+          tar -xzf ngx_cache_purge.tar.gz -C objs/lib
+
+          echo "objs/lib list:"
           ls -lh objs/lib
+          echo "self check:"
           ls -l configure
+          ls -l "objs/lib/ngx_cache_purge-${PURGE_VER}/config"
 
       - name: Patch for Windows x64
         shell: bash
@@ -94,12 +100,13 @@ jobs:
           set -euo pipefail
           cd nginx
 
-          # 强制 OpenSSL 使用 VC-WIN64A
+          # 1. 强制 OpenSSL 使用 VC-WIN64A
           sed -i 's/\$(OPENSSL_TARGET)/VC-WIN64A/g; s/VC-WIN32/VC-WIN64A/g; s|ms\\do_ms|ms\\do_win64a|g' auto/lib/openssl/makefile.msvc
 
-          # 关闭 -WX 避免新版 MSVC 警告中断编译
+          # 2. 关闭 MSVC 的 -WX（警告视为错误）
           sed -i 's/CFLAGS="\$CFLAGS -WX"/# CFLAGS="$CFLAGS -WX"/' auto/cc/msvc
 
+          echo "--- auto/lib/openssl/makefile.msvc ---"
           cat auto/lib/openssl/makefile.msvc
 
       - name: Configure
@@ -110,6 +117,7 @@ jobs:
           PCRE_VER=${{ github.event.inputs.pcre2_version }}
           ZLIB_VER=${{ github.event.inputs.zlib_version }}
           SSL_VER=${{ github.event.inputs.openssl_version }}
+          PURGE_VER=${{ github.event.inputs.cache_purge_version }}
 
           ./configure \
             --with-cc=cl \
@@ -128,6 +136,7 @@ jobs:
             --with-pcre=objs/lib/pcre2-${PCRE_VER} \
             --with-zlib=objs/lib/zlib-${ZLIB_VER} \
             --with-openssl=objs/lib/openssl-${SSL_VER} \
+            --with-openssl-opt=no-asm \
             --with-pcre-jit \
             --with-http_ssl_module \
             --with-http_v2_module \
@@ -138,11 +147,10 @@ jobs:
             --with-http_auth_request_module \
             --with-http_slice_module \
             --with-http_sub_module \
-            --with-http_secure_link_module \
             --with-stream \
             --with-stream_ssl_module \
             --with-stream_realip_module \
-            --with-stream_ssl_preread_module
+            --add-module=objs/lib/ngx_cache_purge-${PURGE_VER}
 
       - name: Build
         shell: cmd

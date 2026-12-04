@@ -1,0 +1,127 @@
+name: Build llama.cpp (Windows x64 + CUDA 12)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_numbers:
+        description: '要合并的 PR 编号（多个请用空格或逗号分隔，如 12345 12346；留空则直接编译最新 master）'
+        required: false
+        type: string
+        default: ''
+      cuda_arch:
+        description: 'CUDA 算力架构（GTX 1660 SUPER 为 75-real）'
+        required: false
+        type: string
+        default: '75-real'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    name: Windows x64 CUDA 12 (sm_75)
+    runs-on: windows-2022
+
+    steps:
+      # 1. 使用 llama.cpp 官方维护的轻量 CUDA 安装动作（含 nvcc/cublas/nvml 等最新编译依赖）
+      - name: Setup CUDA 12.4
+        uses: ggml-org/llama.cpp/.github/actions/windows-setup-cuda@master
+        with:
+          cuda_version: '12.4'
+          cuda_arch: 'x64'
+
+      # 2. 安装 Ninja 加速多核编译
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
+      # 3. 配置 ccache 缓存，加快后续重编速度
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: win-x64-cuda12.4-${{ inputs.cuda_arch }}
+          evict-old-files: 1d
+          max-size: '1G'
+
+      # 4. 克隆最新 llama.cpp 并拉取/合入指定 PR
+      - name: Clone llama.cpp and merge PR(s)
+        shell: pwsh
+        env:
+          PR_NUMBERS: ${{ inputs.pr_numbers }}
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          Set-Location llama.cpp
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          $rawPrs = "$env:PR_NUMBERS".Trim()
+          if ($rawPrs) {
+            $prs = $rawPrs -split '[,\s]+' | ForEach-Object { $_.Trim().TrimStart('#') } | Where-Object { $_ -ne '' }
+            foreach ($pr in $prs) {
+              if ($pr -notmatch '^\d+$') {
+                Write-Error "无效的 PR 编号: $pr"
+                exit 1
+              }
+              Write-Host ">>> 正在拉取 PR #$pr ..."
+              git fetch origin "pull/$pr/head:pr-$pr"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "拉取 PR #$pr 失败，请确认 PR 编号是否存在。"
+                exit 1
+              }
+
+              Write-Host ">>> 正在将 PR #$pr 合并到 master ..."
+              git merge --no-edit "pr-$pr"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "合并 PR #$pr 时发生代码冲突，已终止编译。"
+                exit 1
+              }
+            }
+            $prTag = "pr-" + ($prs -join "-")
+          } else {
+            Write-Host ">>> 未输入 PR 编号，将直接编译最新 master 分支。"
+            $prTag = "master"
+          }
+
+          $commit = (git rev-parse --short HEAD).Trim()
+          "LLAMA_COMMIT=$commit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PR_TAG=$prTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # 5. 使用 MSVC + Ninja + CUDA 12.4 编译 Release 版本
+      - name: Configure and Build
+        shell: cmd
+        env:
+          CUDA_ARCH: ${{ inputs.cuda_arch }}
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          nvcc --version || exit /b 1
+          cmake -S llama.cpp -B llama.cpp\build -G "Ninja Multi-Config" ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=ON ^
+            -DGGML_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCH%" ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DLLAMA_BUILD_TESTS=OFF || exit /b 1
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build llama.cpp\build --config Release -j %NINJA_JOBS% || exit /b 1
+
+      # 6. 整理产物（仅收集 llama.cpp 自身程序和库，不打包 CUDA Toolkit 的 DLL）
+      - name: Stage binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "llama.cpp\build\bin\Release\*.exe" -Destination "dist\"
+          Copy-Item "llama.cpp\build\bin\Release\*.dll" -Destination "dist\" -ErrorAction SilentlyContinue
+          Copy-Item "llama.cpp\LICENSE" -Destination "dist\" -ErrorAction SilentlyContinue
+          Get-ChildItem dist | Select-Object Name, Length
+
+      # 7. 上传为 Workflow Artifacts
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-cpp-win-x64-cuda12-${{ env.PR_TAG }}-${{ env.LLAMA_COMMIT }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
